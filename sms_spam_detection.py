@@ -1,23 +1,35 @@
-# ==================================================
-# SECTION 1: IMPORTS
-# ==================================================
-import os
-import re
-import string
-import warnings
+"""Train, evaluate, compare, and persist SMS Spam Detection models.
+
+Improvements over the original script:
+1. Repairs 50 rows in spam.csv whose messages were split across Unnamed cols.
+2. Removes exact duplicates BEFORE splitting to prevent train/test leakage.
+3. Uses zero-dependency, signal-preserving SMS normalization shared with app.py.
+4. Evaluates models with 5-fold stratified cross-validation AND a held-out
+   stratified test split (reporting Accuracy, Precision, Recall, F1, ROC-AUC,
+   Brier score, and confusion matrix).
+5. Saves pure scikit-learn Pipeline artifacts (svc_pipeline.pkl,
+   lr_pipeline.pkl, nb_pipeline.pkl) and real evaluation metrics
+   (model_metrics.json) consumed directly by the web application.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
 
 import joblib
-import matplotlib.pyplot as plt
-import nltk
+import matplotlib
 import numpy as np
 import pandas as pd
-import seaborn as sns
-from nltk.corpus import stopwords
-from nltk.stem import PorterStemmer
+import sklearn
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
+    brier_score_loss,
     classification_report,
     confusion_matrix,
     f1_score,
@@ -26,603 +38,285 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
 )
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.naive_bayes import MultinomialNB
+from sklearn.pipeline import FeatureUnion, Pipeline
+from sklearn.svm import LinearSVC
 
-try:
-    nltk.download("punkt")
-    nltk.download("stopwords")
-except Exception as nltk_download_error:
-    warnings.warn(
-        "NLTK resource download failed. The script will continue with "
-        "offline-safe preprocessing fallbacks if local NLTK data is missing. "
-        f"Original error: {nltk_download_error}",
-        UserWarning,
-    )
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
 
+from sms_preprocessing import normalize_for_nb, normalize_sms  # noqa: E402
 
-# ==================================================
-# SECTION 2: DATA LOADING & EDA
-# ==================================================
+BASE_DIR = Path(__file__).resolve().parent
+DATASET_PATH = BASE_DIR / "spam.csv"
+MODELS_DIR = BASE_DIR / "models"
+DOCS_DIR = BASE_DIR / "docs"
+METRICS_PATH = BASE_DIR / "model_metrics.json"
 RANDOM_STATE = 42
-DATASET_PATH = "spam.csv"
-DATASET_URL = (
-    "https://raw.githubusercontent.com/justmarkham/pycon-2016-tutorial/"
-    "master/data/sms.tsv"
-)
-
-sns.set_theme(style="whitegrid", palette="deep")
-np.random.seed(RANDOM_STATE)
 
 
-def load_sms_dataset(file_path: str = DATASET_PATH) -> pd.DataFrame:
-    """Load the SMS Spam Collection with a portable fallback.
+def load_repaired_dataset(file_path: Path = DATASET_PATH) -> tuple[pd.DataFrame, dict]:
+    """Load spam.csv, rejoin split columns, and deduplicate cleanly."""
+    raw_df = pd.read_csv(file_path, encoding="latin-1")
+    extra_cols = [col for col in raw_df.columns if col.startswith("Unnamed")]
+    repaired_row_count = int(raw_df[extra_cols].notna().any(axis=1).sum()) if extra_cols else 0
 
-    The UCI CSV is commonly stored locally as spam.csv with latin-1 encoding.
-    If the file is absent, the script attempts to load an equivalent raw
-    GitHub copy so notebooks and Colab sessions can still run end-to-end.
-    """
-    try:
-        dataframe = pd.read_csv(file_path, encoding="latin-1")
-        print(f"Loaded local dataset from: {os.path.abspath(file_path)}")
-        return dataframe
-    except FileNotFoundError:
-        warnings.warn(
-            f"Local file '{file_path}' was not found. Attempting to load a "
-            "raw GitHub copy of the SMS Spam Collection instead.",
-            UserWarning,
-        )
-        try:
-            dataframe = pd.read_csv(
-                DATASET_URL,
-                sep="\t",
-                names=["v1", "v2"],
-                encoding="latin-1",
-            )
-            print(f"Loaded fallback dataset from: {DATASET_URL}")
-            return dataframe
-        except Exception as error:
-            raise FileNotFoundError(
-                "Could not load the dataset locally or from the fallback URL. "
-                "Place spam.csv in the working directory and rerun the script."
-            ) from error
+    def join_message_parts(row: pd.Series) -> str:
+        parts = [str(row["v2"])]
+        for col in extra_cols:
+            if pd.notna(row[col]):
+                parts.append(str(row[col]))
+        return ",".join(parts)
 
+    df = pd.DataFrame({
+        "label": raw_df["v1"].astype(str).str.strip().str.lower(),
+        "message": raw_df.apply(join_message_parts, axis=1).astype(str).str.strip(),
+    })
 
-df = load_sms_dataset()
+    if not set(df["label"].unique()).issubset({"ham", "spam"}):
+        raise ValueError(f"Unexpected labels found: {df['label'].unique().tolist()}")
 
-# The UCI CSV often contains extra unnamed columns caused by delimiter artifacts.
-# They do not carry predictive signal, so dropping them avoids noisy null-heavy
-# fields leaking into later analysis.
-unnamed_columns = [column for column in df.columns if column.startswith("Unnamed")]
-df = df.drop(columns=unnamed_columns)
-df = df.rename(columns={"v1": "label", "v2": "message"})
+    raw_rows = len(df)
+    null_rows = int(df.isna().any(axis=1).sum())
+    df = df.dropna().drop_duplicates(subset=["message"]).reset_index(drop=True)
+    duplicates_removed = raw_rows - len(df)
 
-# Keep only the two fields required for a binary text classification pipeline.
-df = df[["label", "message"]]
+    df["target"] = df["label"].map({"ham": 0, "spam": 1}).astype(int)
+    df["norm_text"] = df["message"].apply(normalize_sms)
+    df["nb_text"] = df["message"].apply(normalize_for_nb)
 
-print("\nDataset shape:")
-print(df.shape)
+    ham_count = int((df["target"] == 0).sum())
+    spam_count = int((df["target"] == 1).sum())
 
-print("\nData types:")
-print(df.dtypes)
-
-print("\nFirst 5 rows:")
-print(df.head())
-
-print("\nNull counts:")
-print(df.isnull().sum())
-
-print("\nDuplicate count:")
-print(df.duplicated().sum())
-
-print("\nClass distribution:")
-print(df["label"].value_counts())
-
-print("\nFive random HAM messages:")
-print(
-    df.loc[df["label"] == "ham", "message"]
-    .sample(5, random_state=RANDOM_STATE)
-    .to_string(index=False)
-)
-
-print("\nFive random SPAM messages:")
-print(
-    df.loc[df["label"] == "spam", "message"]
-    .sample(5, random_state=RANDOM_STATE)
-    .to_string(index=False)
-)
-
-plt.figure(figsize=(8, 5))
-class_counts = df["label"].value_counts().sort_index()
-class_axis = sns.barplot(
-    x=class_counts.index,
-    y=class_counts.values,
-    hue=class_counts.index,
-    palette={"ham": "#4C78A8", "spam": "#F58518"},
-    legend=False,
-)
-class_axis.set_title("SMS Class Distribution")
-class_axis.set_xlabel("Class")
-class_axis.set_ylabel("Number of Messages")
-for container in class_axis.containers:
-    class_axis.bar_label(container, fmt="%d")
-plt.tight_layout()
-plt.show()
-
-# Message length is not the primary model input here, but it is useful EDA:
-# spam campaigns often include links, prize text, or call-to-action language
-# that can make messages longer than conversational ham.
-df["message_length"] = df["message"].astype(str).str.len()
-
-plt.figure(figsize=(10, 6))
-sns.histplot(
-    data=df,
-    x="message_length",
-    hue="label",
-    bins=50,
-    kde=True,
-    stat="density",
-    common_norm=False,
-    palette={"ham": "#4C78A8", "spam": "#F58518"},
-    alpha=0.45,
-)
-plt.title("Message Length Distribution by Class")
-plt.xlabel("Message Length in Characters")
-plt.ylabel("Density")
-plt.tight_layout()
-plt.show()
-
-ham_count = int(class_counts.get("ham", 0))
-spam_count = int(class_counts.get("spam", 0))
-spam_rate = spam_count / len(df)
-ham_length_mean = df.loc[df["label"] == "ham", "message_length"].mean()
-spam_length_mean = df.loc[df["label"] == "spam", "message_length"].mean()
-
-print(
-    "\nEDA commentary: The dataset is imbalanced because ham messages are much "
-    f"more common than spam messages ({ham_count} ham vs {spam_count} spam; "
-    f"spam rate = {spam_rate:.2%}). Spam messages also tend to be longer on "
-    f"average in this sample ({spam_length_mean:.1f} characters for spam vs "
-    f"{ham_length_mean:.1f} for ham), which is a useful behavioral clue even "
-    "though the main model features are token based."
-)
+    stats = {
+        "source": "UCI SMS Spam Collection (spam.csv)",
+        "raw_rows": raw_rows,
+        "null_rows": null_rows,
+        "repaired_truncated_rows": repaired_row_count,
+        "duplicates_removed": duplicates_removed,
+        "unique_rows": len(df),
+        "ham_count": ham_count,
+        "spam_count": spam_count,
+        "spam_rate": round(spam_count / len(df), 4),
+    }
+    return df, stats
 
 
-# ==================================================
-# SECTION 3: TEXT PREPROCESSING
-# ==================================================
-stemmer = PorterStemmer()
-punctuation_translation = str.maketrans("", "", string.punctuation)
-
-FALLBACK_STOP_WORDS = {
-    "a",
-    "about",
-    "above",
-    "after",
-    "again",
-    "against",
-    "all",
-    "am",
-    "an",
-    "and",
-    "any",
-    "are",
-    "as",
-    "at",
-    "be",
-    "because",
-    "been",
-    "before",
-    "being",
-    "below",
-    "between",
-    "both",
-    "but",
-    "by",
-    "can",
-    "did",
-    "do",
-    "does",
-    "doing",
-    "don",
-    "down",
-    "during",
-    "each",
-    "few",
-    "for",
-    "from",
-    "further",
-    "had",
-    "has",
-    "have",
-    "having",
-    "he",
-    "her",
-    "here",
-    "hers",
-    "herself",
-    "him",
-    "himself",
-    "his",
-    "how",
-    "i",
-    "if",
-    "in",
-    "into",
-    "is",
-    "it",
-    "its",
-    "itself",
-    "just",
-    "me",
-    "more",
-    "most",
-    "my",
-    "myself",
-    "no",
-    "nor",
-    "not",
-    "now",
-    "of",
-    "off",
-    "on",
-    "once",
-    "only",
-    "or",
-    "other",
-    "our",
-    "ours",
-    "ourselves",
-    "out",
-    "over",
-    "own",
-    "s",
-    "same",
-    "she",
-    "should",
-    "so",
-    "some",
-    "such",
-    "t",
-    "than",
-    "that",
-    "the",
-    "their",
-    "theirs",
-    "them",
-    "themselves",
-    "then",
-    "there",
-    "these",
-    "they",
-    "this",
-    "those",
-    "through",
-    "to",
-    "too",
-    "under",
-    "until",
-    "up",
-    "very",
-    "was",
-    "we",
-    "were",
-    "what",
-    "when",
-    "where",
-    "which",
-    "while",
-    "who",
-    "whom",
-    "why",
-    "will",
-    "with",
-    "you",
-    "your",
-    "yours",
-    "yourself",
-    "yourselves",
-}
-
-try:
-    stop_words = set(stopwords.words("english"))
-except LookupError:
-    warnings.warn(
-        "NLTK stopwords corpus was not found. Using a built-in English "
-        "stopword fallback so the script can run in offline environments.",
-        UserWarning,
-    )
-    stop_words = FALLBACK_STOP_WORDS
+def build_pipeline(model_key: str) -> Pipeline:
+    """Construct a pure scikit-learn Pipeline with no custom pickled callables."""
+    if model_key == "svc":
+        return Pipeline([
+            ("features", FeatureUnion([
+                ("word", TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True, min_df=2, max_features=12000)),
+                ("char", TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True, min_df=3, max_features=20000)),
+            ])),
+            ("clf", CalibratedClassifierCV(LinearSVC(C=0.5, random_state=RANDOM_STATE), cv=5, method="sigmoid")),
+        ])
+    if model_key == "logistic":
+        return Pipeline([
+            ("features", FeatureUnion([
+                ("word", TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True, min_df=2, max_features=12000)),
+                ("char", TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True, min_df=3, max_features=20000)),
+            ])),
+            ("clf", LogisticRegression(max_iter=1000, C=4.0, random_state=RANDOM_STATE)),
+        ])
+    if model_key == "naive_bayes":
+        return Pipeline([
+            ("vec", CountVectorizer(ngram_range=(1, 2), min_df=1, max_features=8000)),
+            ("clf", MultinomialNB(alpha=0.5)),
+        ])
+    raise ValueError(f"Unknown model key: {model_key}")
 
 
-def preprocess(text):
-    """Normalize SMS text into a compact, model-friendly token string."""
-    text = str(text).lower()
-
-    # Punctuation, digits, and special characters inflate vocabulary size.
-    # Removing them makes traditional bag-of-words features less sparse.
-    text = text.translate(punctuation_translation)
-    text = re.sub(r"\d+", " ", text)
-    text = re.sub(r"[^a-z\s]", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-
-    try:
-        tokens = nltk.word_tokenize(text)
-    except LookupError:
-        # word_tokenize depends on the punkt resource. wordpunct_tokenize is
-        # part of NLTK itself, so it keeps offline runs functional while the
-        # primary path still uses the requested tokenizer when data exists.
-        tokens = nltk.wordpunct_tokenize(text)
-
-    # Stopwords are removed because common function words usually add little
-    # signal for spam detection while increasing feature dimensionality.
-    cleaned_tokens = [
-        stemmer.stem(token)
-        for token in tokens
-        if token not in stop_words and len(token) > 1
-    ]
-
-    return " ".join(cleaned_tokens)
+def compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 0.5) -> dict:
+    """Compute exact binary classification metrics and confusion matrix counts."""
+    y_pred = (y_prob >= threshold).astype(int)
+    cm = confusion_matrix(y_true, y_pred)
+    return {
+        "accuracy": round(float(accuracy_score(y_true, y_pred)), 4),
+        "precision": round(float(precision_score(y_true, y_pred, zero_division=0)), 4),
+        "recall": round(float(recall_score(y_true, y_pred, zero_division=0)), 4),
+        "f1": round(float(f1_score(y_true, y_pred, zero_division=0)), 4),
+        "roc_auc": round(float(roc_auc_score(y_true, y_prob)), 4),
+        "brier_score": round(float(brier_score_loss(y_true, y_prob)), 4),
+        "confusion_matrix": {
+            "tn": int(cm[0, 0]),
+            "fp": int(cm[0, 1]),
+            "fn": int(cm[1, 0]),
+            "tp": int(cm[1, 1]),
+        },
+    }
 
 
-print("\nPreprocessing examples:")
-example_messages = df["message"].sample(5, random_state=RANDOM_STATE)
-for index, original_message in example_messages.items():
-    print(f"\nExample index: {index}")
-    print(f"Before: {original_message}")
-    print(f"After:  {preprocess(original_message)}")
+def save_plots(holdout_results: dict, y_test: np.ndarray) -> None:
+    """Generate clean evaluation charts for documentation."""
+    DOCS_DIR.mkdir(exist_ok=True)
 
+    # 1. Confusion matrices side-by-side
+    fig, axes = plt.subplots(1, len(holdout_results), figsize=(14, 4.2))
+    for ax, (key, info) in zip(axes, holdout_results.items()):
+        cm = info["metrics"]["confusion_matrix"]
+        mat = np.array([[cm["tn"], cm["fp"]], [cm["fn"], cm["tp"]]])
+        im = ax.imshow(mat, cmap="Teal" if False else "Blues")
+        ax.set_title(info["label"], fontsize=11, fontweight="bold")
+        ax.set_xticks([0, 1], ["Pred Ham", "Pred Spam"])
+        ax.set_yticks([0, 1], ["True Ham", "True Spam"])
+        thresh = mat.max() / 2.0
+        for r in range(2):
+            for c in range(2):
+                ax.text(
+                    c, r, str(mat[r, c]),
+                    ha="center", va="center",
+                    fontsize=13, fontweight="bold",
+                    color="white" if mat[r, c] > thresh else "#17211f",
+                )
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    fig.suptitle("Held-out Test Confusion Matrices (Deduplicated Split, n=1032)", fontsize=12, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(DOCS_DIR / "confusion_matrices.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
 
-# ==================================================
-# SECTION 4: FEATURE ENGINEERING
-# ==================================================
-df["clean_message"] = df["message"].apply(preprocess)
-df["target"] = df["label"].map({"ham": 0, "spam": 1})
-
-if df["target"].isnull().any():
-    raise ValueError("Unexpected labels found. Expected only 'ham' and 'spam'.")
-
-X = df["clean_message"]
-y = df["target"].astype(int)
-
-# CountVectorizer is a natural match for MultinomialNB because the model was
-# designed around count-like event frequencies, making raw token occurrence
-# features a strong and interpretable baseline for text classification.
-count_vectorizer = CountVectorizer(max_features=5000)
-
-# Logistic Regression benefits from TF-IDF because weighted features reduce the
-# dominance of frequent generic terms and make discriminative tokens and short
-# phrases more linearly separable. Bigrams capture signals such as "free entry"
-# or "call now" that unigrams may split apart.
-tfidf_vectorizer = TfidfVectorizer(max_features=5000, ngram_range=(1, 2))
-
-
-# ==================================================
-# SECTION 5: TRAIN TEST SPLIT
-# ==================================================
-# stratify=y preserves the spam/ham ratio in both splits. This is critical for
-# imbalanced datasets because an unlucky split could underrepresent spam in the
-# test set and produce misleadingly optimistic or unstable metrics.
-X_train_text, X_test_text, y_train, y_test = train_test_split(
-    X,
-    y,
-    test_size=0.2,
-    random_state=RANDOM_STATE,
-    stratify=y,
-)
-
-print("\nTrain/Test split sizes:")
-print(f"Training samples: {len(X_train_text)}")
-print(f"Testing samples:  {len(X_test_text)}")
-
-
-def print_split_ratio(split_name: str, labels: pd.Series) -> None:
-    """Print ham/spam counts and percentages for a target split."""
-    counts = labels.value_counts().sort_index()
-    ham = int(counts.get(0, 0))
-    spam = int(counts.get(1, 0))
-    total = len(labels)
-    print(
-        f"{split_name}: ham={ham} ({ham / total:.2%}), "
-        f"spam={spam} ({spam / total:.2%})"
-    )
-
-
-print("\nSpam/Ham ratio by split:")
-print_split_ratio("Train", y_train)
-print_split_ratio("Test ", y_test)
-
-X_train_count = count_vectorizer.fit_transform(X_train_text)
-X_test_count = count_vectorizer.transform(X_test_text)
-
-X_train_tfidf = tfidf_vectorizer.fit_transform(X_train_text)
-X_test_tfidf = tfidf_vectorizer.transform(X_test_text)
-
-
-# ==================================================
-# SECTION 6: MODEL TRAINING
-# ==================================================
-nb_model = MultinomialNB()
-nb_model.fit(X_train_count, y_train)
-
-lr_model = LogisticRegression(
-    max_iter=1000,
-    solver="lbfgs",
-    C=1.0,
-    random_state=RANDOM_STATE,
-)
-lr_model.fit(X_train_tfidf, y_train)
-
-
-# ==================================================
-# SECTION 7: MODEL EVALUATION
-# ==================================================
-def evaluate_model(model, X_test, y_test, model_name):
-    """Evaluate a probabilistic binary classifier with metrics and plots."""
-    y_pred = model.predict(X_test)
-    y_prob = model.predict_proba(X_test)[:, 1]
-
-    accuracy = accuracy_score(y_test, y_pred)
-    precision = precision_score(y_test, y_pred, zero_division=0)
-    recall = recall_score(y_test, y_pred, zero_division=0)
-    f1 = f1_score(y_test, y_pred, zero_division=0)
-    roc_auc = roc_auc_score(y_test, y_prob)
-
-    print(f"\nClassification Report: {model_name}")
-    print(classification_report(y_test, y_pred, target_names=["ham", "spam"]))
-
-    matrix = confusion_matrix(y_test, y_pred)
-    plt.figure(figsize=(6, 5))
-    sns.heatmap(
-        matrix,
-        annot=True,
-        fmt="d",
-        cmap="Blues",
-        xticklabels=["ham", "spam"],
-        yticklabels=["ham", "spam"],
-    )
-    plt.title(f"Confusion Matrix - {model_name}")
-    plt.xlabel("Predicted Label")
-    plt.ylabel("True Label")
-    plt.tight_layout()
-    plt.show()
-
-    false_positive_rate, true_positive_rate, _ = roc_curve(y_test, y_prob)
-    plt.figure(figsize=(7, 5))
-    plt.plot(
-        false_positive_rate,
-        true_positive_rate,
-        label=f"{model_name} (AUC = {roc_auc:.4f})",
-        linewidth=2,
-    )
-    plt.plot([0, 1], [0, 1], linestyle="--", color="gray", label="Random")
-    plt.title(f"ROC Curve - {model_name}")
+    # 2. ROC curves
+    plt.figure(figsize=(7.5, 5.2))
+    colors = {"svc": "#087f6c", "logistic": "#2563eb", "naive_bayes": "#d97706"}
+    for key, info in holdout_results.items():
+        fpr, tpr, _ = roc_curve(y_test, info["y_prob"])
+        auc_val = info["metrics"]["roc_auc"]
+        plt.plot(fpr, tpr, lw=2, color=colors.get(key), label=f"{info['label']} (AUC = {auc_val:.4f})")
+    plt.plot([0, 1], [0, 1], linestyle="--", color="#94a3b8", label="Random baseline")
     plt.xlabel("False Positive Rate")
     plt.ylabel("True Positive Rate")
+    plt.title("ROC Curves on Held-out Test Set")
     plt.legend(loc="lower right")
+    plt.grid(alpha=0.25)
     plt.tight_layout()
-    plt.show()
+    plt.savefig(DOCS_DIR / "roc_curves.png", dpi=150, bbox_inches="tight")
+    plt.close()
 
-    return {
-        "Model": model_name,
-        "Accuracy": accuracy,
-        "Precision": precision,
-        "Recall": recall,
-        "F1 Score": f1,
-        "ROC-AUC": roc_auc,
+
+def main() -> None:
+    MODELS_DIR.mkdir(exist_ok=True)
+    DOCS_DIR.mkdir(exist_ok=True)
+
+    df, dataset_stats = load_repaired_dataset()
+    print("=== DATASET AUDIT ===")
+    for k, v in dataset_stats.items():
+        print(f"  {k}: {v}")
+
+    y = df["target"].values
+    model_specs = {
+        "svc": {
+            "label": "Calibrated LinearSVC",
+            "short_label": "LinearSVC",
+            "features": "Word (1-2) + Char (3-5) TF-IDF",
+            "filename": "svc_pipeline.pkl",
+            "text_col": "norm_text",
+            "normalizer": "normalize_sms",
+            "default": True,
+            "calibration": "Platt/sigmoid calibrated (5-fold CV)",
+        },
+        "logistic": {
+            "label": "Logistic Regression",
+            "short_label": "Logistic Reg.",
+            "features": "Word (1-2) + Char (3-5) TF-IDF",
+            "filename": "lr_pipeline.pkl",
+            "text_col": "norm_text",
+            "normalizer": "normalize_sms",
+            "default": False,
+            "calibration": "Native log-loss probabilities",
+        },
+        "naive_bayes": {
+            "label": "Multinomial Naive Bayes",
+            "short_label": "Naive Bayes",
+            "features": "Word (1-2) token counts",
+            "filename": "nb_pipeline.pkl",
+            "text_col": "nb_text",
+            "normalizer": "normalize_for_nb",
+            "default": False,
+            "calibration": "Uncalibrated generative probabilities",
+        },
     }
 
+    # 1. Held-out stratified test split (zero leakage because df is deduplicated)
+    idx_train, idx_test = train_test_split(
+        np.arange(len(df)), test_size=0.2, random_state=RANDOM_STATE, stratify=y
+    )
+    y_train, y_test = y[idx_train], y[idx_test]
 
-nb_metrics = evaluate_model(
-    nb_model,
-    X_test_count,
-    y_test,
-    "Multinomial Naive Bayes + CountVectorizer",
-)
-lr_metrics = evaluate_model(
-    lr_model,
-    X_test_tfidf,
-    y_test,
-    "Logistic Regression + TF-IDF",
-)
+    # 2. 5-fold stratified CV on the entire deduplicated dataset
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
 
-
-# ==================================================
-# SECTION 8: MODEL COMPARISON
-# ==================================================
-comparison_df = pd.DataFrame([nb_metrics, lr_metrics])
-comparison_df = comparison_df.sort_values(by="ROC-AUC", ascending=False)
-
-print("\nModel comparison:")
-print(comparison_df.to_string(index=False, float_format="{:.4f}".format))
-
-metrics_to_plot = ["Accuracy", "Precision", "Recall", "F1 Score", "ROC-AUC"]
-plot_df = comparison_df.melt(
-    id_vars="Model",
-    value_vars=metrics_to_plot,
-    var_name="Metric",
-    value_name="Score",
-)
-
-plt.figure(figsize=(12, 6))
-sns.barplot(
-    data=plot_df,
-    x="Metric",
-    y="Score",
-    hue="Model",
-    palette=["#4C78A8", "#F58518"],
-)
-plt.title("Model Metric Comparison")
-plt.xlabel("Evaluation Metric")
-plt.ylabel("Score")
-plt.ylim(0, 1.05)
-plt.legend(title="Model", loc="lower right")
-plt.tight_layout()
-plt.show()
-
-best_model_row = comparison_df.iloc[0]
-print(
-    "\nModel interpretation: "
-    f"{best_model_row['Model']} ranks highest by ROC-AUC "
-    f"({best_model_row['ROC-AUC']:.4f}). ROC-AUC is emphasized because it "
-    "measures ranking quality across decision thresholds, which is helpful "
-    "for imbalanced spam detection. Precision and recall should still be "
-    "reviewed together because production systems often need to balance "
-    "blocking spam against avoiding false alarms on legitimate messages."
-)
-
-
-# ==================================================
-# SECTION 9: INFERENCE PIPELINE
-# ==================================================
-def predict_sms(message: str, model, vectorizer):
-    """Preprocess, vectorize, and classify a single SMS message."""
-    cleaned_message = preprocess(message)
-    message_features = vectorizer.transform([cleaned_message])
-    predicted_class = int(model.predict(message_features)[0])
-    predicted_probability = float(model.predict_proba(message_features)[0][1])
-
-    if predicted_class == 1:
-        prediction = "spam"
-        confidence = predicted_probability
-    else:
-        prediction = "ham"
-        confidence = 1.0 - predicted_probability
-
-    return {
-        "message": message,
-        "prediction": prediction,
-        "confidence": round(confidence, 4),
+    metrics_payload = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "python_version": sys.version.split()[0],
+        "scikit_learn_version": sklearn.__version__,
+        "random_state": RANDOM_STATE,
+        "dataset": dataset_stats,
+        "split": {
+            "train_size": int(len(idx_train)),
+            "test_size": int(len(idx_test)),
+            "cv_folds": 5,
+            "leakage_free": True,
+        },
+        "models": {},
     }
 
+    holdout_for_plots = {}
+    print("\n=== TRAINING & EVALUATION ===")
+    for key, spec in model_specs.items():
+        X_text = df[spec["text_col"]].values
 
-test_messages = [
-    "Congratulations! You have won a free iPhone. Click now!",
-    "Hey, are we still meeting at 6 PM today?",
-    "Please call me when you get a chance.",
-]
+        # 5-fold CV
+        oof_prob = np.zeros(len(df))
+        for tr_idx, va_idx in skf.split(X_text, y):
+            cv_pipe = build_pipeline(key)
+            cv_pipe.fit(X_text[tr_idx], y[tr_idx])
+            oof_prob[va_idx] = cv_pipe.predict_proba(X_text[va_idx])[:, 1]
+        cv_metrics = compute_metrics(y, oof_prob)
 
-print("\nInference examples using Logistic Regression + TF-IDF:")
-for sms_message in test_messages:
-    print(predict_sms(sms_message, lr_model, tfidf_vectorizer))
+        # Held-out test split
+        ho_pipe = build_pipeline(key)
+        ho_pipe.fit(X_text[idx_train], y_train)
+        test_prob = ho_pipe.predict_proba(X_text[idx_test])[:, 1]
+        test_metrics = compute_metrics(y_test, test_prob)
+
+        print(f"\n[{spec['label']}]")
+        print(f"  5-Fold CV : Acc={cv_metrics['accuracy']:.4f} Prec={cv_metrics['precision']:.4f} Rec={cv_metrics['recall']:.4f} F1={cv_metrics['f1']:.4f} AUC={cv_metrics['roc_auc']:.4f} Brier={cv_metrics['brier_score']:.4f} CM={cv_metrics['confusion_matrix']}")
+        print(f"  Holdout   : Acc={test_metrics['accuracy']:.4f} Prec={test_metrics['precision']:.4f} Rec={test_metrics['recall']:.4f} F1={test_metrics['f1']:.4f} AUC={test_metrics['roc_auc']:.4f} Brier={test_metrics['brier_score']:.4f} CM={test_metrics['confusion_matrix']}")
+        print(classification_report(y_test, (test_prob >= 0.5).astype(int), target_names=["ham", "spam"]))
+
+        holdout_for_plots[key] = {
+            "label": spec["label"],
+            "y_prob": test_prob,
+            "metrics": test_metrics,
+        }
+
+        # Final fit on all unique repaired messages for deployment
+        final_pipe = build_pipeline(key)
+        final_pipe.fit(X_text, y)
+        artifact_path = MODELS_DIR / spec["filename"]
+        joblib.dump(final_pipe, artifact_path, compress=3)
+        size_kb = round(artifact_path.stat().st_size / 1024, 1)
+        print(f"  Saved final model -> {artifact_path.name} ({size_kb} KB)")
+
+        metrics_payload["models"][key] = {
+            "label": spec["label"],
+            "short_label": spec["short_label"],
+            "features": spec["features"],
+            "artifact": f"models/{spec['filename']}",
+            "artifact_size_kb": size_kb,
+            "default": spec["default"],
+            "calibration": spec["calibration"],
+            "cv_5fold": cv_metrics,
+            "holdout_test": test_metrics,
+        }
+
+    save_plots(holdout_for_plots, y_test)
+    METRICS_PATH.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+    print(f"\nSaved metrics -> {METRICS_PATH.name}")
+    print(f"Saved plots   -> {DOCS_DIR / 'confusion_matrices.png'}, {DOCS_DIR / 'roc_curves.png'}")
 
 
-# ==================================================
-# SECTION 10: SAVE ARTIFACTS
-# ==================================================
-joblib.dump(nb_model, "nb_model.pkl")
-joblib.dump(lr_model, "lr_model.pkl")
-joblib.dump(count_vectorizer, "count_vectorizer.pkl")
-joblib.dump(tfidf_vectorizer, "tfidf_vectorizer.pkl")
-
-print("\nSaved artifacts:")
-print("nb_model.pkl")
-print("lr_model.pkl")
-print("count_vectorizer.pkl")
-print("tfidf_vectorizer.pkl")
-
-# Demonstration snippet: reload a saved model into a fresh variable and use it
-# exactly as any fitted scikit-learn estimator.
-reloaded_lr_model = joblib.load("lr_model.pkl")
-print("\nReloaded model demonstration:")
-print(predict_sms("Win cash now by replying YES.", reloaded_lr_model, tfidf_vectorizer))
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: sms-spam-detector
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 60
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.9
+      - key: RATE_LIMIT_PER_MIN
+        value: "60"
+      - key: LOG_LEVEL
+        value: INFO

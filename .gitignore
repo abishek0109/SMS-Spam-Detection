@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.pycache_check/
+.venv/
+venv/
+env/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs & caches
+*.log
+.matplotlib_cache/
+.agents/
+
+# Legacy ungrouped model artifacts (replaced by models/*.pkl)
+count_vectorizer.pkl
+lr_model.pkl
+nb_model.pkl
+tfidf_vectorizer.pkl
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.url
+.vscode/
+.idea/

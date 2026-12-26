@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Detect spam and phishing SMS messages right in your browser using real scikit-learn models trained on the UCI SMS Spam Collection.">
+  <meta name="theme-color" content="#087f6c">
+  <title>SMS Classifier | SMS Spam Detection</title>
+  <link rel="icon" type="image/png" href="./favicon.png">
+  <link rel="shortcut icon" href="./favicon.ico">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="SMS Classifier home">
+      <img src="./sms-shield.png" alt="" width="38" height="38">
+      <span>SMS Classifier</span>
+    </a>
+    <nav class="top-nav" aria-label="Page sections">
+      <a href="#analyzer">Analyzer</a>
+      <a href="#history">History</a>
+      <a href="#performance">Performance</a>
+      <a href="#how-it-works">About</a>
+    </nav>
+    <div class="system-status" id="system-status">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span id="status-text">Loading models…</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="workspace" id="analyzer" aria-labelledby="page-title">
+      <div class="intro">
+        <p class="eyebrow">SMS SPAM DETECTION · RUNS 100% IN YOUR BROWSER</p>
+        <h1 id="page-title">Check a message before you trust it.</h1>
+        <p>Inspect single texts or batches with three trained scikit-learn models exported directly to the browser. Your messages never leave your device.</p>
+      </div>
+
+      <div class="mode-tabs" role="tablist" aria-label="Analysis mode">
+        <button type="button" class="mode-tab active" role="tab" aria-selected="true" aria-controls="single-panel" id="tab-single">Single SMS</button>
+        <button type="button" class="mode-tab" role="tab" aria-selected="false" aria-controls="batch-panel" id="tab-batch">Batch check</button>
+      </div>
+
+      <!-- Single SMS mode -->
+      <div class="classifier-layout" id="single-panel" role="tabpanel" aria-labelledby="tab-single">
+        <form class="composer" id="prediction-form" novalidate>
+          <div class="field-heading">
+            <label for="message">Message content</label>
+            <div class="meta-controls">
+              <span id="message-stats">0 / 5000 · 0 words</span>
+              <button type="button" class="text-action" id="clear-message" hidden>Clear</button>
+            </div>
+          </div>
+          <textarea
+            id="message"
+            name="message"
+            maxlength="5000"
+            placeholder="Paste or type an SMS message… (Ctrl/⌘ + Enter to analyze)"
+            autocomplete="off"
+          ></textarea>
+
+          <div class="example-row" aria-label="Example messages">
+            <span>Try an example:</span>
+            <button type="button" class="example-button" data-example="Congratulations! You have won a free iPhone. Click now to claim your prize!">Prize scam</button>
+            <button type="button" class="example-button" data-example="ALERT: Your account is suspended! Verify immediately at http://bit.ly/3x9FakeBank">Phishing link</button>
+            <button type="button" class="example-button" data-example="Hey, are we still meeting at 6 PM today? Let me know if you need a ride.">Legit meeting</button>
+            <button type="button" class="example-button" data-example="Your OTP for login is 482910. Do not share it with anyone.">OTP alert</button>
+            <button type="button" class="example-button" data-example="Get 50% off your next pizza order today only! Show this code: PIZZA50">Promo offer</button>
+          </div>
+
+          <div class="form-controls">
+            <fieldset class="model-picker">
+              <legend>Detection model</legend>
+              <div class="segmented-control three-col">
+                <input type="radio" id="model-svc" name="model" value="svc" checked>
+                <label for="model-svc">LinearSVC</label>
+                <input type="radio" id="model-logistic" name="model" value="logistic">
+                <label for="model-logistic">Logistic Reg.</label>
+                <input type="radio" id="model-nb" name="model" value="naive_bayes">
+                <label for="model-nb">Naive Bayes</label>
+              </div>
+            </fieldset>
+
+            <button class="analyze-button" id="analyze-button" type="submit" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="7"></circle>
+                <path d="m20 20-3.5-3.5"></path>
+              </svg>
+              <span>Loading models…</span>
+            </button>
+          </div>
+          <p class="form-error" id="form-error" role="alert"></p>
+        </form>
+
+        <aside class="result-panel idle" id="result-panel" aria-live="polite">
+          <div class="idle-state" id="idle-state">
+            <img src="./sms-shield.png" alt="" width="96" height="96">
+            <h2>Ready to analyze</h2>
+            <p>Submit an SMS to see its classification, score calibration, detected risk cues, and key words.</p>
+          </div>
+
+          <div class="result-content" id="result-content" hidden>
+            <div class="result-heading">
+              <span class="result-icon" id="result-icon" aria-hidden="true">
+                <svg id="icon-ham" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"></path>
+                  <path d="m9 12 2 2 4-4"></path>
+                </svg>
+                <svg id="icon-spam" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" hidden>
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"></path>
+                  <path d="M12 8v4"></path>
+                  <path d="M12 16h.01"></path>
+                </svg>
+              </span>
+              <div class="result-heading-text">
+                <p>CLASSIFICATION</p>
+                <h2 id="result-label">Likely ham</h2>
+              </div>
+              <button type="button" class="copy-button" id="copy-result" title="Copy prediction result" aria-label="Copy prediction result">
+                <span id="copy-label">Copy</span>
+              </button>
+            </div>
+
+            <div class="confidence-block">
+              <div class="confidence-value">
+                <span id="score-heading">Calibrated confidence</span>
+                <strong id="confidence-value">0%</strong>
+              </div>
+              <div class="confidence-track" aria-hidden="true">
+                <span id="confidence-fill"></span>
+              </div>
+              <p class="score-note" id="calibration-note"></p>
+            </div>
+
+            <p class="explanation-text" id="explanation-text"></p>
+            <div class="warning-banner" id="caution-banner" hidden></div>
+
+            <div class="signals-block" id="signals-block" hidden>
+              <h3>Detected cues</h3>
+              <ul class="signal-list" id="signal-list"></ul>
+            </div>
+
+            <div class="terms-block" id="terms-block" hidden>
+              <h3>Key influencing terms</h3>
+              <div class="term-chips" id="term-chips"></div>
+            </div>
+
+            <dl class="probability-list">
+              <div>
+                <dt>Spam score</dt>
+                <dd id="spam-probability">0%</dd>
+              </div>
+              <div>
+                <dt>Ham score</dt>
+                <dd id="ham-probability">0%</dd>
+              </div>
+              <div>
+                <dt>Model</dt>
+                <dd id="model-name">-</dd>
+              </div>
+              <div>
+                <dt>Features</dt>
+                <dd id="feature-name">-</dd>
+              </div>
+            </dl>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Batch mode -->
+      <div class="batch-layout" id="batch-panel" role="tabpanel" aria-labelledby="tab-batch" hidden>
+        <form class="composer" id="batch-form" novalidate>
+          <div class="field-heading">
+            <label for="batch-input">Enter one SMS per line (up to 20 messages)</label>
+            <span id="batch-count">0 / 20 lines</span>
+          </div>
+          <textarea
+            id="batch-input"
+            name="batch_messages"
+            placeholder="Hey, are we still on for lunch today?&#10;WINNER! Claim your £1000 prize now by calling 09061701461&#10;Your meeting starts in 15 minutes in room B."
+            autocomplete="off"
+          ></textarea>
+          <div class="form-controls">
+            <fieldset class="model-picker">
+              <legend>Detection model</legend>
+              <div class="segmented-control three-col">
+                <input type="radio" id="batch-svc" name="batch_model" value="svc" checked>
+                <label for="batch-svc">LinearSVC</label>
+                <input type="radio" id="batch-logistic" name="batch_model" value="logistic">
+                <label for="batch-logistic">Logistic Reg.</label>
+                <input type="radio" id="batch-nb" name="batch_model" value="naive_bayes">
+                <label for="batch-nb">Naive Bayes</label>
+              </div>
+            </fieldset>
+            <button class="analyze-button" id="batch-button" type="submit" disabled>
+              <span>Loading models…</span>
+            </button>
+          </div>
+          <p class="form-error" id="batch-error" role="alert"></p>
+        </form>
+
+        <div class="batch-results" id="batch-results" hidden>
+          <div class="batch-summary" id="batch-summary"></div>
+          <div class="history-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Message</th>
+                  <th>Result</th>
+                  <th>Spam score</th>
+                  <th>Top cue</th>
+                </tr>
+              </thead>
+              <tbody id="batch-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Session stats & history -->
+    <section class="history-section" id="history" aria-labelledby="history-title">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">IN-BROWSER SESSION ONLY</p>
+          <h2 id="history-title">Recent checks</h2>
+        </div>
+        <button class="icon-button" id="clear-history" type="button" title="Clear session history" aria-label="Clear session history">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 6h18"></path>
+            <path d="M8 6V4h8v2"></path>
+            <path d="M19 6l-1 14H6L5 6"></path>
+          </svg>
+        </button>
+      </div>
+
+      <div class="stats-strip" id="stats-strip" hidden>
+        <div class="stat-item">
+          <span class="stat-label">Checked</span>
+          <strong id="stat-total">0</strong>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">Flagged spam</span>
+          <strong class="spam-text" id="stat-spam">0</strong>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">Likely ham</span>
+          <strong class="ham-text" id="stat-ham">0</strong>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">Spam rate</span>
+          <strong id="stat-rate">0%</strong>
+        </div>
+      </div>
+
+      <div class="history-empty" id="history-empty">
+        No messages analyzed in this browser session yet. History is held only in memory and cleared when you reload or click clear.
+      </div>
+      <div class="history-table-wrap" id="history-table-wrap" hidden>
+        <table>
+          <thead>
+            <tr>
+              <th>Message</th>
+              <th>Result</th>
+              <th>Confidence</th>
+              <th>Model</th>
+            </tr>
+          </thead>
+          <tbody id="history-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Verified ML performance -->
+    <section class="info-section" id="performance" aria-labelledby="perf-title">
+      <div class="section-inner">
+        <p class="eyebrow">EVALUATED BENCHMARKS</p>
+        <h2 id="perf-title">Verified model performance</h2>
+        <p class="section-lead" id="dataset-summary">
+          Evaluated using 5-fold stratified cross-validation on a deduplicated, repaired copy of the UCI SMS Spam Collection.
+        </p>
+
+        <div class="history-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th>Accuracy</th>
+                <th>Precision</th>
+                <th>Recall</th>
+                <th>F1</th>
+                <th>ROC-AUC</th>
+                <th>False Neg.</th>
+                <th>False Pos.</th>
+              </tr>
+            </thead>
+            <tbody id="metrics-body">
+              <tr><td colspan="8">Loading verified metrics…</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="metrics-footnote">
+          Lower <strong>False Neg.</strong> means fewer spam messages slip through undetected. Default model is <strong>Calibrated LinearSVC</strong>, chosen for the highest F1 score and lowest Brier calibration error.
+        </p>
+      </div>
+    </section>
+
+    <!-- How it works & privacy -->
+    <section class="info-section alt-bg" id="how-it-works" aria-labelledby="how-title">
+      <div class="section-inner">
+        <p class="eyebrow">TRANSPARENCY &amp; PRIVACY</p>
+        <h2 id="how-title">How detection works</h2>
+        <div class="three-card-grid">
+          <article class="info-card">
+            <h3>1. Signal-preserving cleanup</h3>
+            <p>Links, phone numbers, shortcodes, money amounts, and percentages are mapped into canonical tokens instead of stripped—preserving critical phishing and scam clues.</p>
+          </article>
+          <article class="info-card">
+            <h3>2. Word &amp; character features</h3>
+            <p>TF-IDF combines word n-grams (1–2) with character n-grams (3–5) to catch obfuscated spellings, urgent call-to-actions, and prize terminology.</p>
+          </article>
+          <article class="info-card">
+            <h3>3. Zero-server privacy &amp; limits</h3>
+            <p>Real scikit-learn weights run entirely inside your browser—submitted SMS messages never leave your device. Because training data comes from the ~2012 UCI dataset, modern bank alerts or OTPs may occasionally be flagged.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>SMS Classifier · scikit-learn models running client-side</span>
+    <a href="https://github.com/abishek0109/SMS-Spam-Detection" target="_blank" rel="noopener noreferrer">View source &amp; Flask API on GitHub</a>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
